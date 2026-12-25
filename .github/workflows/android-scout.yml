@@ -1,0 +1,83 @@
+name: Android port - step 1
+
+# Lays ManIsCat2's Android changes on top of Pluto and reports what clashes.
+# It does not build an APK yet.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    env:
+      PLUTO_URL: https://github.com/Llennpie/Pluto.git
+      UPSTREAM_URL: https://github.com/coop-deluxe/sm64coopdx.git
+      ANDROID_URL: https://github.com/ManIsCat2/sm64coopdx.git
+    steps:
+      - name: Merge the Android port into Pluto
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/out"
+          mkdir -p "$out/files"
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git config --global merge.conflictStyle diff3
+
+          git clone "$PLUTO_URL" src
+          cd src
+          git remote add upstream "$UPSTREAM_URL"
+          git remote add android "$ANDROID_URL"
+          git fetch --no-tags upstream
+          git remote set-head upstream --auto
+          git fetch --no-tags android '+refs/tags/Av*:refs/tags/Av*'
+
+          pluto_base=$(git merge-base HEAD upstream/HEAD) || { echo "Pluto shares no history with coopdx"; exit 1; }
+
+          # Pick the Android release whose coopdx version is closest to Pluto's
+          best="" best_n=""
+          for tag in $(git tag --sort=v:refname -l 'Av*'); do
+            base=$(git merge-base "$tag" upstream/HEAD) || continue
+            n=$(git rev-list --count "$pluto_base...$base")
+            echo "$tag is $n coopdx commits away" >> "$out/report.txt"
+            if [ -z "$best_n" ] || [ "$n" -lt "$best_n" ]; then best=$tag best_n=$n; fi
+          done
+          [ -n "$best" ] || { echo "No Android release tags found"; exit 1; }
+
+          # Squash the Android-only changes into one commit, then cherry-pick it
+          base=$(git merge-base "$best" upstream/HEAD)
+          port=$(git commit-tree "$best^{tree}" -p "$base" -m "Android changes from $best")
+          git checkout -q -b android-port
+          git -c merge.renameLimit=999999 cherry-pick --no-commit "$port" || true
+          [ -n "$(git status --porcelain)" ] || { echo "Nothing was applied"; exit 1; }
+
+          {
+            echo
+            echo "Pluto branched from coopdx at: $(git log -1 --date=short --format='%h %ad %s' "$pluto_base")"
+            echo "Android release used: $best"
+            echo
+            echo "Conflicts:"
+            git status --porcelain | grep -E '^(DD|AU|UD|UA|DU|AA|UU) ' || echo "none"
+          } >> "$out/report.txt"
+
+          # Collect the clashing files and the Android build files (text only)
+          {
+            git diff --name-only --diff-filter=U
+            git ls-files Makefile Android.mk settings.gradle platform .github
+          } | sort -u | while read -r f; do
+            if [ -f "$f" ] && grep -Iq . "$f"; then cp --parents "$f" "$out/files/"; fi
+          done
+          git diff "$base" "$best" -- . ':(exclude)docs' > "$out/android-changes.diff"
+          git diff --stat=200 "$pluto_base" HEAD > "$out/pluto-changes.txt"
+
+          cat "$out/report.txt"
+          { echo '```'; cat "$out/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: scout
+          path: out
+          include-hidden-files: true
