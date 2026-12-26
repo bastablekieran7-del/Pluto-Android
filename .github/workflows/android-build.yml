@@ -52,9 +52,9 @@ jobs:
               write(p, s)
           def block(p, start):
               old = subprocess.check_output(['git', 'show', 'Av0.1:' + p]).decode('utf-8', 'replace')
-              m = re.search(start + r'.*?^\s*#endif[^\n]*\n', old, re.M | re.S)
+              m = re.search(start + r'.*?^\s*#endif[^\n]*(?:\n|\Z)', old, re.M | re.S)
               if not m: bad.append('Av0.1 ' + p)
-              return m[0] if m else ''
+              return m[0].rstrip('\n') + '\n' if m else ''
 
           INC = '#ifdef TOUCH_CONTROLS\n#include <stdbool.h>\n#include <PR/ultratypes.h>\n#include <SDL2/SDL.h>\n#include "pc/controller/controller_touchscreen.h"\n#endif\n'
 
@@ -161,11 +161,14 @@ jobs:
           # The desktop crash handler doesn't build on Android
           add('src/pc/crash_handler.c', r'^#if \(defined\(_WIN32\) \|\| defined\(__linux__\)\) && !defined\(WAPI_DUMMY\)',
               ' && !defined(__ANDROID__)')
+          add('src/pc/crash_handler.c', r'^#if \(defined\(_WIN32\) \|\| defined\(__linux__\)\)',
+              '#ifdef __ANDROID__\n#include <PR/ultratypes.h>\n#include "src/pc/djui/djui.h"\n#endif\n', before=True)
 
           # Pluto's ImGui menus must use the OpenGL ES backend
           for f in P('src/saturn').rglob('*.cpp'):
               if 'libs/imgui' in str(f): continue
-              s = read(f).replace('imgui_impl_opengl2.h', 'imgui_impl_opengl3.h').replace('ImGui_ImplOpenGL2_', 'ImGui_ImplOpenGL3_')
+              s = re.sub(r'#include <(GL/glew|SDL2/SDL_opengl|SDL2/SDL_opengl_glext)\.h>', '#include <GLES3/gl3.h>', read(f))
+              s = s.replace('imgui_impl_opengl2.h', 'imgui_impl_opengl3.h').replace('ImGui_ImplOpenGL2_', 'ImGui_ImplOpenGL3_')
               write(f, re.sub(r'ImGui_ImplOpenGL3_Init\([^;]*\);', 'ImGui_ImplOpenGL3_Init("#version 100");', s))
           P('src/saturn/libs/imgui/imgui_impl_opengl2.cpp').unlink(missing_ok=True)
 
@@ -174,6 +177,7 @@ jobs:
           ifeq ($(TARGET_ANDROID),1)
             NDK_BIN := $(ANDROID_NDK_LATEST_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin
             CC := $(NDK_BIN)/aarch64-linux-android24-clang
+            CC_CHECK := true
             CXX := $(CC)++
             LD := $(CXX)
             AR := $(NDK_BIN)/llvm-ar
@@ -182,7 +186,10 @@ jobs:
             CFLAGS := $(filter-out -march=% -m64 -DWINSOCK,$(CFLAGS)) -fPIC -fsigned-char -ferror-limit=0 \
               -DTARGET_ANDROID -DUSE_GLES -DTOUCH_CONTROLS -DIMGUI_IMPL_OPENGL_ES2 \
               -Iplatform/android/include -Iplatform/android/include/SDL2 -Wno-c++11-narrowing \
-              -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types
+              -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types \
+              -Wno-error=incompatible-pointer-types -Wno-error=implicit-int -Wno-error=return-type \
+              -Wno-error=return-mismatch -Wno-register
+            CXXFLAGS += -include cstdint -include cstring -include cmath -include algorithm -include string
             LDFLAGS := -shared -Wl,--no-undefined -static-libstdc++ lua-obj/liblua.a \
               -Lplatform/android/android/lib/arm64-v8a -Lbass -lSDL2 -lbass -lbass_fx \
               -lGLESv2 -lGLESv3 -llog -landroid -lz -ldl -lm
@@ -241,9 +248,10 @@ jobs:
         run: |
           mkdir -p report
           cp patch-problems.txt report/ 2>/dev/null || true
-          grep -E 'error:|undefined symbol|undefined reference|\*\*\*|curl:' build.log 2>/dev/null | head -300 > report/errors.txt || true
+          grep -E 'error:|undefined symbol|undefined reference|\*\*\*|curl:' build.log 2>/dev/null | awk '!seen[$0]++' | head -400 > report/errors.txt || true
+          gzip -c build.log > report/build.log.gz 2>/dev/null || true
           tail -n 150 build.log > report/log-end.txt 2>/dev/null || true
-          tar czf report/source.tar.gz --exclude='*.png' --exclude=imgui -C src Makefile src include 2>/dev/null || true
+          tar czf report/source.tar.gz --exclude='*.png' --exclude='*.a' --exclude='*.so' --exclude='*.dll' --exclude=imgui -C src Makefile src include data lib/lua/include lib/src levels/level_defines.h 2>/dev/null || true
           { echo '```'; cat patch-problems.txt 2>/dev/null; head -n 30 report/errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
